@@ -10,24 +10,27 @@
 /* variable roles are kept -- the s1 and s2 accumulators, the 5552-byte       */
 /* blocking, the deferred modulo -- so this file can be diffed against its    */
 /* source when it misbehaves.  lodepng is under the zlib licence, which       */
-/* satisfies both arms of this file's dual licence.                           */
+/* permits its use under this file's MIT OR GPL-2.0-or-later.                 */
 /*----------------------------------------------------------------------------*/
 /* Adler32.cs -- the RFC 1950 checksum that terminates a zlib stream (ADLER_) */
 /*----------------------------------------------------------------------------*/
-/* WHAT IT IS.  Two running sums, defined in RFC 1950 section 9:              */
+/* WHAT IT IS.  Two running sums, defined in RFC 1950 section 2.2, its        */
+/* sample code in section 9:                                                  */
 /*                                                                            */
 /*     s1 = 1 + b1 + b2 + ... + bn            (mod 65521)                     */
 /*     s2 = (1 + b1) + (1 + b1 + b2) + ...    (mod 65521)                     */
 /*                                                                            */
 /* and the checksum is s2 in the high sixteen bits, s1 in the low sixteen.    */
-/* s1 starts at 1, not 0 -- which is why the checksum of an EMPTY input is 1  */
-/* rather than 0, a distinction that matters because it is exactly what       */
-/* distinguishes "empty stream" from "uninitialised variable".                */
+/* s1 starts at 1, not 0, so the checksum of an EMPTY input is 1 rather than  */
+/* 0; section 8.2 gives the reason, which is that the length of the input     */
+/* then counts in s2, so a run of zeroes does not checksum to nothing.        */
 /*                                                                            */
-/* WHY 65521.  It is the largest prime below 2^16.  A prime modulus makes the */
-/* sum sensitive to byte ORDER as well as byte VALUES, which a plain sum is   */
-/* not -- swap two bytes and s1 is unchanged but s2 moves.  That is the whole */
-/* point of the second accumulator.                                           */
+/* WHY 65521, AND WHY TWO SUMS.  The second sum is what senses byte ORDER --  */
+/* swap two different bytes and s1 is unchanged but s2 moves by their         */
+/* distance times their difference, mod 65521, so the swap goes unseen only   */
+/* when the two positions are a multiple of 65521 apart.  65521 is the        */
+/* largest prime below 2^16, and section 8.2 has it prime to avoid a large    */
+/* class of two-byte errors that would leave the check unchanged.             */
 /*                                                                            */
 /* WHY 5552, WHICH IS THE ONLY NON-OBVIOUS NUMBER HERE.  Taking the modulo    */
 /* after every byte would cost two divisions per byte, and divisions are the  */
@@ -39,28 +42,30 @@
 /*     n * (n + 1) / 2 * 255 + (n + 1) * 65520  <  2^32                       */
 /*                                                                            */
 /* holds at n = 5552 and fails at 5553.  It is not a round number and it is   */
-/* not arbitrary; it comes straight from zlib and is reproduced by lodepng.   */
+/* not arbitrary; RFC 1950 section 8.2 gives it, and lodepng uses it.         */
 /*                                                                            */
-/* THE ROLLOVER IS WORTH A TEST OF ITS OWN.  An input shorter than 5552 bytes */
-/* never exercises the blocking loop at all, so an implementation that got    */
-/* the block boundary wrong would pass every small test and fail only on real */
-/* image data, so this is tested against an input longer than one block.      */
+/* THE ROLLOVER IS WORTH A TEST OF ITS OWN.  An input of at most 5552 bytes   */
+/* is folded in one pass of the blocking loop and never reaches a second      */
+/* block, so an implementation that got the block boundary wrong would pass   */
+/* every small test and fail only on longer inputs, such as real image data;  */
+/* a test of this has to use an input longer than one block.                  */
 /*                                                                            */
 /* PORTABILITY: pure integer arithmetic, no platform surface at all.          */
 /*----------------------------------------------------------------------------*/
 
+/* The framework: only ArgumentNullException, for a null buffer. */
 using System;
 
 namespace GraphicsEncDec
 {
     /*------------------------------------------------------------------------*/
-    /* Adler32:                                                               */
+    /* ADLER_clsAdler32:                                                      */
     /* Static-only and stateless -- a running checksum is carried in a plain  */
-    /* uint by the caller, exactly as with Crc32, so there is no object to    */
-    /* own and no thread affinity to reason about.                            */
+    /* uint by the caller, exactly as with CRC32_clsCrc32, so there is no     */
+    /* object to own and no thread affinity to reason about.                  */
     /*------------------------------------------------------------------------*/
 
-    public static class Adler32
+    public static class ADLER_clsAdler32
     {
         /*--------------------------------------------------------------------*/
         /* The algorithm's fixed parameters, named rather than written as     */
@@ -94,29 +99,33 @@ namespace GraphicsEncDec
             return(ADLER_INITIAL);
         }
 
-        /*--------------------------------------------------------------------*/
-        /* ADLER_Update:                                                      */
-        /*                                                                    */
-        /* Folds a window of bytes into a running Adler-32 and returns the    */
-        /* new running value.                                                 */
-        /*                                                                    */
-        /* Unlike CRC-32 there is no separate finish step, because Adler-32   */
-        /* has no final inversion -- the running value IS the checksum at     */
-        /* every point.  That asymmetry between the two primitives is real    */
-        /* and is not an oversight here; adding a no-op ADLER_Finish for      */
-        /* symmetry would suggest a transformation that does not exist.       */
-        /*                                                                    */
-        /* Arguments:                                                         */
-        /*     uRunning  : The value from ADLER_Begin, or from the previous   */
-        /*                 ADLER_Update.                                      */
-        /*     arrData   : Buffer holding the bytes.  Must not be null.       */
-        /*     iOffset   : Index of the first byte to fold in.                */
-        /*     iLength   : Count of bytes to fold in, starting at iOffset.    */
-        /*                                                                    */
-        /* Returns:                                                           */
-        /*     uint      : The new running value, which is also a valid       */
-        /*                 checksum of everything folded in so far.           */
-        /*--------------------------------------------------------------------*/
+        /*---------------------------------------------------------------------*/
+        /* ADLER_Update:                                                       */
+        /*                                                                     */
+        /* Folds a window of bytes into a running Adler-32 and returns the     */
+        /* new running value.                                                  */
+        /*                                                                     */
+        /* Unlike CRC-32 there is no separate finish step, because Adler-32    */
+        /* has no final inversion -- the running value IS the checksum at      */
+        /* every point.  That asymmetry between the two primitives is real     */
+        /* and is not an oversight here; adding a no-op ADLER_Finish for       */
+        /* symmetry would suggest a transformation that does not exist.        */
+        /*                                                                     */
+        /* Arguments:                                                          */
+        /*     uRunning  : The value from ADLER_Begin, or from the previous    */
+        /*                 ADLER_Update.                                       */
+        /*     arrData   : Buffer holding the bytes.  A null buffer throws     */
+        /*                 ArgumentNullException.                              */
+        /*     iOffset   : Index of the first byte to fold in.                 */
+        /*     iLength   : Count of bytes to fold in, starting at iOffset;     */
+        /*                 zero or less folds in nothing.  A window that runs  */
+        /*                 off the array is not checked here: the runtime's    */
+        /*                 bounds check throws IndexOutOfRangeException.       */
+        /*                                                                     */
+        /* Returns:                                                            */
+        /*     uint      : The new running value, which is also a valid        */
+        /*                 checksum of everything folded in so far.            */
+        /*---------------------------------------------------------------------*/
 
         public static uint ADLER_Update(uint uRunning, byte[] arrData, int iOffset, int iLength)
         {
@@ -136,12 +145,14 @@ namespace GraphicsEncDec
             uS1 = uRunning & 0xFFFFu;
             uS2 = (uRunning >> 16) & 0xFFFFu;
 
+            /* The window, walked from its first byte; a length of zero or      */
+            /* less folds in nothing, and the running value comes back as is.   */
             iRemaining = iLength;
             iPos       = iOffset;
 
             while (iRemaining > 0)
-            {   /* Process at most one block's worth before reducing, so the   */
-                /* inner loop pays no division at all.                         */
+            {   /* One block per iteration: at most ADLER_BLOCK_MAX bytes        */
+                /* before reducing, so the inner loop pays no division at all.   */
                 if (iRemaining > ADLER_BLOCK_MAX)
                 {   /* More than a block left: take a full block this time round. */
                     iBlock = ADLER_BLOCK_MAX;
@@ -151,12 +162,14 @@ namespace GraphicsEncDec
                     iBlock = iRemaining;
                 }
 
+                /* This block is spoken for. */
                 iRemaining = iRemaining - iBlock;
 
                 for (i = 0; i < iBlock; i++)
-                {   /* s1 accumulates the bytes; s2 accumulates s1, which is   */
-                    /* what makes the result order-sensitive.  Neither can     */
-                    /* overflow within a block -- that is what 5552 buys.      */
+                {   /* One byte per iteration.  s1 accumulates the bytes; s2   */
+                    /* accumulates s1, which is what makes the result          */
+                    /* order-sensitive.  Neither can overflow within a block   */
+                    /* -- that is what ADLER_BLOCK_MAX buys.                   */
                     uS1 = uS1 + arrData[iPos];
                     uS2 = uS2 + uS1;
                     iPos = iPos + 1;
@@ -180,9 +193,12 @@ namespace GraphicsEncDec
         /*                                                                    */
         /* Arguments:                                                         */
         /*     arrData  : Buffer holding the bytes to checksum.  Not          */
-        /*                modified.  Must not be null.                        */
+        /*                modified.  A null buffer throws                     */
+        /*                ArgumentNullException.                              */
         /*     iOffset  : Index of the first byte covered.                    */
-        /*     iLength  : Count of bytes covered, starting at iOffset.        */
+        /*     iLength  : Count of bytes covered, starting at iOffset; zero   */
+        /*                or less covers nothing, and a window off the array  */
+        /*                throws, as for ADLER_Update.                        */
         /*                                                                    */
         /* Returns:                                                           */
         /*     uint     : The Adler-32, ready to be written big-endian as a   */
@@ -193,6 +209,7 @@ namespace GraphicsEncDec
         {
             uint uRunning;
 
+            /* The same seed the incremental form starts from. */
             uRunning = ADLER_Begin();
 
             /* No finish step exists for Adler-32; the running value is the   */

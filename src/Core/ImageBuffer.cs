@@ -19,49 +19,53 @@
 /*                                                                            */
 /*     ((y * IMG_iWidth) + x) * IMG_iChannels + c                             */
 /*                                                                            */
-/* That is stb_image's own layout, and matching it is deliberate: this        */
-/* library's codecs are transcodings of stb, and a transcoded function that   */
-/* has to re-index as it goes cannot be diffed against its source when it     */
-/* misbehaves.                                                                */
+/* That is stb_image's own layout, and matching it is deliberate: most of     */
+/* this library's codecs are transcodings of stb (QOI's is of phoboslab's     */
+/* qoi.h, the GIF encoder's quantiser of gif-h, and PNG names a source per    */
+/* path), and a transcoded function that has to re-index as it goes cannot be */
+/* diffed against its source when it misbehaves.                              */
 /*                                                                            */
 /* TWO SAMPLE ARRAYS, EXACTLY ONE LIVE.  PNG's full specification carries     */
-/* 16-bit samples; the other four formats never do.  Rather than widen every  */
-/* image to ushort (which would double memory and halve cache density in the  */
-/* exact inner loops that matter) or pack 16-bit into byte pairs (which taxes */
+/* 16-bit samples; the other four codecs return 8-bit.  Rather than widen     */
+/* every image to ushort (which would double memory and halve cache density   */
+/* in the exact inner loops that matter) or pack 16-bit into byte pairs       */
+/* (which taxes                                                               */
 /* every read with a shift-pair and gets unpacked at the point of use         */
 /* anyway), the buffer carries one array of each type and IMG_iBitsPerSample  */
 /* says which is live.  The other is null.  This was chosen deliberately over */
 /* a single widened array and over a generic, for the reasons above.          */
 /*                                                                            */
-/* Reference-type null with an explicit == null test is the sanctioned form.  */
-/* Nullable value types, ?? and ?. are banned throughout this library and     */
-/* appear nowhere in it.                                                      */
+/* The dead array is a plain reference null, tested with == null.             */
 /*                                                                            */
 /* WHAT IS DELIBERATELY ABSENT: palette, gamma, ICC profile, EXIF, DPI.  A    */
 /* decoder resolves a palette to real samples before returning, so a buffer   */
-/* is always true colour or true grayscale and a consumer never has to know   */
+/* is always true color or true grayscale and a consumer never has to know    */
 /* what the file happened to be.  Metadata, if it is ever wanted, is a purely */
 /* additive change -- adding a field here breaks nobody, whereas changing the */
 /* sample layout breaks everyone.                                             */
 /*                                                                            */
 /* PORTABILITY: nothing in this file is Windows-specific, and nothing in this */
 /* library may be.  No System.Drawing, no P/Invoke, no registry, no platform  */
-/* string handling.  The library references System.dll and nothing else.      */
+/* string handling.                                                           */
 /*----------------------------------------------------------------------------*/
 
+/* The framework: ArgumentNullException, thrown here only for a caller's   */
+/* own bug (a null buffer or destination), and OutOfMemoryException,       */
+/* caught where the sample array is allocated.                             */
 using System;
 
 namespace GraphicsEncDec
 {
     /*------------------------------------------------------------------------*/
-    /* ImageBuffer:                                                           */
+    /* IMG_clsBuffer:                                                         */
     /* A decoded raster image, plus the static helpers that create and check  */
     /* one.  Sealed because the "exactly one sample array is live" invariant  */
     /* is enforced by the helpers below, and a subclass could quietly break   */
-    /* it in a way no codec would defend against.                             */
+    /* it: the encoders run IMG_TryValidate on a buffer they are handed, but  */
+    /* nothing re-checks it between those checks.                             */
     /*------------------------------------------------------------------------*/
 
-    public sealed class ImageBuffer
+    public sealed class IMG_clsBuffer
     {
         /*--------------------------------------------------------------------*/
         /* Channel counts.  These are the only four legal values, and they    */
@@ -87,15 +91,16 @@ namespace GraphicsEncDec
         /* Sanity ceiling on a single dimension.  Matches stb_image's own     */
         /* limit of 1 << 24.  Its purpose is not to be a real-world cap but   */
         /* to make a corrupt header fail immediately instead of asking the    */
-        /* allocator for an absurd block -- a decoder is fed hostile bytes by */
-        /* definition, and a bogus width is the cheapest attack there is.     */
+        /* allocator for an absurd block -- a decoder meets malformed bytes   */
+        /* as a matter of course (a truncated file, a slicer's bad output),   */
+        /* and a bogus width is the cheapest corruption there is.             */
         /*--------------------------------------------------------------------*/
 
         public const int IMG_MAX_DIMENSION = 1 << 24;    // 16777216 pixels per side
 
         /*--------------------------------------------------------------------*/
         /* The image itself.  Plain public fields, no properties: this is a   */
-        /* data carrier and it reads the way the equivalent C struct would.   */
+        /* data carrier, read and written as plain fields.                    */
         /* Every name carries the IMG_ group prefix and a Hungarian type tag, */
         /* so a grep for any one of them returns exactly this definition and  */
         /* its real uses.                                                     */
@@ -105,25 +110,34 @@ namespace GraphicsEncDec
         public int      IMG_iHeight;                     // pixel rows; always >= 1 on a valid buffer
         public int      IMG_iChannels;                   // one of the IMG_CHANNELS_* values above
         public int      IMG_iBitsPerSample;              // IMG_BITS_8 or IMG_BITS_16; nothing else
-        public byte[]   IMG_arrSamples8;                 // live when 8-bit, else null
-        public ushort[] IMG_arrSamples16;                // live when 16-bit, else null
+        public byte[]   IMG_arrSamples8;                 // live when 8-bit, else null; at least IMG_SampleCount long
+        public ushort[] IMG_arrSamples16;                // live when 16-bit, else null; at least IMG_SampleCount long
 
         /*--------------------------------------------------------------------*/
         /* IMG_TryAllocate:                                                   */
         /*                                                                    */
         /* Creates a zero-filled buffer of the requested geometry, validating */
-        /* every argument before allocating anything.  This is the ONLY       */
-        /* sanctioned way to make an ImageBuffer inside this library: a       */
-        /* decoder that hand-rolls one can get the invariant wrong, and the   */
-        /* whole point of routing through here is that it cannot.             */
+        /* every argument before allocating anything, so a decoder routed     */
+        /* through here cannot get the invariant wrong.  GifCodec.cs is the   */
+        /* one that builds its own, from samples it already holds, and runs   */
+        /* IMG_TryValidate on the result.                                     */
+        /*                                                                    */
+        /* A geometry that fits an int but not the machine is refused too:    */
+        /* the SAMPLE ARRAY's out-of-memory failure -- the one allocation a   */
+        /* header sizes -- answers false with its reason, so a corrupt header */
+        /* can never throw out of a decoder.  The carrier made before it is a */
+        /* few fixed fields, and its out-of-memory, like any small object's   */
+        /* in this program, is the runtime's own and is not caught here.      */
         /*                                                                    */
         /* The sample count is computed in LONG arithmetic and checked before */
         /* it is narrowed to int.  A 30000 x 30000 RGBA image is 3.6 billion  */
-        /* samples, which overflows a signed int and would otherwise wrap to  */
-        /* a small positive number -- allocating a tiny array that every      */
+        /* samples, which overflows a signed int: computed in int it wraps to */
+        /* -694 967 296, which an allocation would refuse with an exception,  */
+        /* and other products wrap to a small positive number -- 65537 x      */
+        /* 65536 gray gives 65536 -- allocating a tiny array that every       */
         /* subsequent write runs off the end of.  A corrupt header can ask    */
-        /* for exactly that, so the check is a security boundary and not a    */
-        /* tidiness measure.                                                  */
+        /* for exactly that, so the check is the guard against malformed data */
+        /* corrupting the picture, not a tidiness measure.                    */
         /*                                                                    */
         /* Arguments:                                                         */
         /*     iWidth          : Requested width in pixels.  Must be at least */
@@ -140,16 +154,17 @@ namespace GraphicsEncDec
         /*                                                                    */
         /* Returns:                                                           */
         /*     bool            : true when imgOut holds a usable buffer;      */
-        /*                       false when the geometry was rejected, in     */
-        /*                       which case nothing was allocated.            */
+        /*                       false when the geometry was rejected or its  */
+        /*                       samples could not be allocated, in which     */
+        /*                       case nothing is handed back.                 */
         /*--------------------------------------------------------------------*/
 
         public static bool IMG_TryAllocate(int iWidth, int iHeight, int iChannels,
                                            int iBitsPerSample,
-                                           out ImageBuffer imgOut, out string sReason)
+                                           out IMG_clsBuffer imgOut, out string sReason)
         {
-            ImageBuffer imgNew;
-            long        lSampleCount;
+            IMG_clsBuffer imgNew;
+            long          lSampleCount;
 
             /* Fail closed: the out parameters are set before any test runs,   */
             /* so no path can leave a caller reading an uninitialised value.   */
@@ -191,23 +206,36 @@ namespace GraphicsEncDec
 
             /* Geometry accepted.  Build the carrier, then allocate exactly   */
             /* one of the two sample arrays and leave the other null.         */
-            imgNew                    = new ImageBuffer();
+            imgNew                    = new IMG_clsBuffer();
             imgNew.IMG_iWidth         = iWidth;
             imgNew.IMG_iHeight        = iHeight;
             imgNew.IMG_iChannels      = iChannels;
             imgNew.IMG_iBitsPerSample = iBitsPerSample;
 
-            if (iBitsPerSample == IMG_BITS_8)
-            {   /* Eight-bit image: the byte array is live and the ushort array stays null. */
-                imgNew.IMG_arrSamples8  = new byte[(int)lSampleCount];
-                imgNew.IMG_arrSamples16 = null;
+            try
+            {   /* The allocation itself can fail on a geometry that fits an    */
+                /* array index but not the machine -- a corrupt header asking   */
+                /* for gigabytes -- and that is an answer of false like any     */
+                /* other refusal, never an exception out of a decoder whose     */
+                /* contract is not to throw on bad data.                        */
+                if (iBitsPerSample == IMG_BITS_8)
+                {   /* Eight-bit image: the byte array is live and the ushort array stays null. */
+                    imgNew.IMG_arrSamples8  = new byte[(int)lSampleCount];
+                    imgNew.IMG_arrSamples16 = null;
+                }
+                else
+                {   /* Sixteen-bit image: the ushort array is live and the byte array stays null. */
+                    imgNew.IMG_arrSamples8  = null;
+                    imgNew.IMG_arrSamples16 = new ushort[(int)lSampleCount];
+                }
             }
-            else
-            {   /* Sixteen-bit image: the ushort array is live and the byte array stays null. */
-                imgNew.IMG_arrSamples8  = null;
-                imgNew.IMG_arrSamples16 = new ushort[(int)lSampleCount];
+            catch (OutOfMemoryException)
+            {   /* Not enough memory for it: refused, nothing kept. */
+                sReason = "image needs " + lSampleCount.ToString() + " samples, more memory than is available";
+                return(false);
             }
 
+            /* Handed over only now that nothing above can still refuse it. */
             imgOut = imgNew;
 
             /* Success: imgOut holds a zero-filled buffer of the exact         */
@@ -222,11 +250,14 @@ namespace GraphicsEncDec
         /* internally consistent, before an encoder starts indexing into it.  */
         /* IMG_TryAllocate cannot be the only guard, because a caller may     */
         /* legitimately build a buffer by hand or mutate one it was given,    */
-        /* and an encoder reading a buffer whose array length disagrees with  */
-        /* its own width and height will walk off the end.                    */
+        /* and an encoder reading a buffer whose array is shorter than its    */
+        /* own width and height need will walk off the end.  A longer array   */
+        /* is accepted, since every walk counts the geometry                  */
+        /* (IMG_SampleCount).                                                 */
         /*                                                                    */
-        /* Every public encode entry point calls this first.  It is cheap --  */
-        /* a handful of integer compares, no traversal of the samples.        */
+        /* It is cheap -- a handful of integer compares, no traversal of the  */
+        /* samples -- and BmpCodec.cs, GifCodec.cs and JpegCodec.cs among     */
+        /* others run it before they index a buffer they were handed.         */
         /*                                                                    */
         /* Arguments:                                                         */
         /*     imgIn    : The buffer to check.  A null reference is a caller  */
@@ -238,14 +269,15 @@ namespace GraphicsEncDec
         /*                                                                    */
         /* Returns:                                                           */
         /*     bool     : true when every field agrees with every other and   */
-        /*                the live sample array is exactly the right length;  */
-        /*                false otherwise.                                    */
+        /*                the live sample array holds at least the samples    */
+        /*                the geometry needs; false otherwise.                */
         /*--------------------------------------------------------------------*/
 
-        public static bool IMG_TryValidate(ImageBuffer imgIn, out string sReason)
+        public static bool IMG_TryValidate(IMG_clsBuffer imgIn, out string sReason)
         {
             long lExpectedSamples;
 
+            /* Clear until a test below finds the first inconsistency. */
             sReason = "";
 
             if (imgIn == null)
@@ -276,7 +308,7 @@ namespace GraphicsEncDec
             lExpectedSamples = (long)imgIn.IMG_iWidth * (long)imgIn.IMG_iHeight * (long)imgIn.IMG_iChannels;
 
             if (imgIn.IMG_iBitsPerSample == IMG_BITS_8)
-            {   /* Eight-bit: the byte array must be present, the ushort array absent, and the length exact. */
+            {   /* Eight-bit: the byte array must be present, the ushort array absent, and long enough. */
                 if (imgIn.IMG_arrSamples8 == null)
                 {   /* Depth says 8-bit but the 8-bit array was never allocated. */
                     sReason = "buffer is 8-bit but IMG_arrSamples8 is null";
@@ -289,8 +321,12 @@ namespace GraphicsEncDec
                     return(false);
                 }
 
-                if ((long)imgIn.IMG_arrSamples8.Length != lExpectedSamples)
-                {   /* Array length disagrees with the geometry -- the exact case that walks off the end. */
+                if ((long)imgIn.IMG_arrSamples8.Length < lExpectedSamples)
+                {   /* Shorter than the geometry needs: a walk would run      */
+                    /* off the end.  A LONGER array is accepted -- a caller   */
+                    /* may reuse one large buffer for pictures of several     */
+                    /* sizes -- and every walk counts the geometry's          */
+                    /* samples, never the array's length (IMG_SampleCount).   */
                     sReason = "8-bit sample array holds " + imgIn.IMG_arrSamples8.Length.ToString() +
                               " samples but the geometry needs " + lExpectedSamples.ToString();
                     return(false);
@@ -310,8 +346,10 @@ namespace GraphicsEncDec
                     return(false);
                 }
 
-                if ((long)imgIn.IMG_arrSamples16.Length != lExpectedSamples)
-                {   /* Length disagrees with geometry on the 16-bit path. */
+                if ((long)imgIn.IMG_arrSamples16.Length < lExpectedSamples)
+                {   /* Shorter than the geometry needs on the 16-bit   */
+                    /* path; a longer array is accepted, as on the     */
+                    /* 8-bit path above.                               */
                     sReason = "16-bit sample array holds " + imgIn.IMG_arrSamples16.Length.ToString() +
                               " samples but the geometry needs " + lExpectedSamples.ToString();
                     return(false);
@@ -323,8 +361,9 @@ namespace GraphicsEncDec
                 return(false);
             }
 
-            /* Every field agrees with every other and the live array is the   */
-            /* exact length the geometry demands: safe to index into.          */
+            /* Every field agrees with every other and the live array holds at   */
+            /* least the samples the geometry demands: safe to index into, up    */
+            /* to IMG_SampleCount.                                               */
             return(true);
         }
 
@@ -332,18 +371,19 @@ namespace GraphicsEncDec
         /* IMG_SampleCount:                                                   */
         /*                                                                    */
         /* Returns the total number of samples in a buffer -- width times     */
-        /* height times channels -- which is also the length of whichever     */
-        /* sample array is live.                                              */
-        /*                                                                    */
-        /* This exists so codecs stop recomputing the product inline and      */
-        /* getting the channel factor wrong, which is the single easiest      */
-        /* mistake to make in this layout.  It assumes the buffer has already */
-        /* passed IMG_TryValidate; it does not re-check, because it is called */
-        /* from loop preambles where a second validation would be waste.      */
+        /* height times channels.  It is NOT necessarily the length of the    */
+        /* live sample array: a caller may supply a longer, reused array, so  */
+        /* every walk over a picture's samples counts this, never the         */
+        /* array's length (PNG's sub-byte check, QOI's decode and encode      */
+        /* walks and BMP's alpha fill call it for that).  It names the        */
+        /* channel factor, the single easiest mistake to make in this         */
+        /* layout, and it assumes the                                         */
+        /* buffer has already passed IMG_TryValidate rather than checking     */
+        /* again.                                                             */
         /*                                                                    */
         /* Arguments:                                                         */
-        /*     imgIn  : A buffer that has already been validated.  Must not   */
-        /*              be null.                                              */
+        /*     imgIn  : A buffer that has already been validated.  A null     */
+        /*              throws ArgumentNullException.                         */
         /*                                                                    */
         /* Returns:                                                           */
         /*     int    : Total sample count.  Guaranteed to fit an int because */
@@ -351,7 +391,7 @@ namespace GraphicsEncDec
         /*              geometry whose product does not.                      */
         /*--------------------------------------------------------------------*/
 
-        public static int IMG_SampleCount(ImageBuffer imgIn)
+        public static int IMG_SampleCount(IMG_clsBuffer imgIn)
         {
             if (imgIn == null)
             {   /* A null here is a caller bug, not image data, so it throws. */
@@ -368,23 +408,21 @@ namespace GraphicsEncDec
         /*                                                                    */
         /* Returns the number of SAMPLES from the start of one pixel row to   */
         /* the start of the next.  Samples, not bytes: on a 16-bit buffer the */
-        /* byte stride is twice this, and codecs that need the byte figure    */
-        /* say so at the point of use rather than having two near-identical   */
-        /* helpers whose names could be confused.                             */
+        /* byte stride is twice this.                                         */
         /*                                                                    */
-        /* There is no row padding in this layout, so this is simply width    */
-        /* times channels -- but naming it makes the many loops that step a   */
-        /* row at a time read as intent rather than as arithmetic.            */
+        /* Public surface, kept for callers outside the library.  There is no */
+        /* row padding in this layout, so it is simply width times channels,  */
+        /* which the codecs inside the library work out for themselves.       */
         /*                                                                    */
         /* Arguments:                                                         */
-        /*     imgIn  : A buffer that has already been validated.  Must not   */
-        /*              be null.                                              */
+        /*     imgIn  : A buffer that has already been validated.  A null     */
+        /*              throws ArgumentNullException.                         */
         /*                                                                    */
         /* Returns:                                                           */
         /*     int    : Samples per row.                                      */
         /*--------------------------------------------------------------------*/
 
-        public static int IMG_RowStride(ImageBuffer imgIn)
+        public static int IMG_RowStride(IMG_clsBuffer imgIn)
         {
             if (imgIn == null)
             {   /* Caller bug, same reasoning as IMG_SampleCount. */
@@ -400,18 +438,18 @@ namespace GraphicsEncDec
         /* IMG_SampleIndex:                                                   */
         /*                                                                    */
         /* Maps a pixel coordinate and channel to an index into the live      */
-        /* sample array.  Written once, here, so no codec has to spell the    */
-        /* formula out again -- and so the formula appears in exactly one     */
-        /* place if the layout is ever revisited.                             */
+        /* sample array, by the formula in the file header.                   */
         /*                                                                    */
-        /* Bounds are NOT checked.  This is called from the innermost loop of */
-        /* every codec, where the caller has already established the range,   */
-        /* and a redundant compare per sample is precisely the cost this      */
-        /* library cannot afford.  Callers that are not certain of their      */
-        /* bounds must check before calling, not after.                       */
+        /* Public surface, for a caller's own indexing and tests; the codecs  */
+        /* index the arrays with their own arithmetic, so a change of layout  */
+        /* has to reach them too.                                             */
+        /*                                                                    */
+        /* Bounds are NOT checked: a caller that is not certain of them must  */
+        /* check before calling, not after.                                   */
         /*                                                                    */
         /* Arguments:                                                         */
-        /*     imgIn     : A validated buffer.  Must not be null.             */
+        /*     imgIn     : A validated buffer.  No null test is made, so a    */
+        /*                 null throws NullReferenceException at the read.    */
         /*     iX        : Pixel column, 0 to IMG_iWidth - 1.                 */
         /*     iY        : Pixel row, 0 to IMG_iHeight - 1.                   */
         /*     iChannel  : Channel within the pixel, 0 to IMG_iChannels - 1.  */
@@ -421,7 +459,7 @@ namespace GraphicsEncDec
         /*                 whichever the buffer's depth makes live.           */
         /*--------------------------------------------------------------------*/
 
-        public static int IMG_SampleIndex(ImageBuffer imgIn, int iX, int iY, int iChannel)
+        public static int IMG_SampleIndex(IMG_clsBuffer imgIn, int iX, int iY, int iChannel)
         {
             /* Row-major, interleaved, no padding -- the one formula this   */
             /* whole library indexes by.                                    */
@@ -456,83 +494,146 @@ namespace GraphicsEncDec
         /* nearly opaque -- a mistake that looks like a decoder bug and is    */
         /* not.                                                               */
         /*                                                                    */
-        /* PUBLIC, having started private.  The question "what value means    */
-        /* opaque at this sample width?" belongs to the                       */
-        /* type that owns the sample width, and every codec that synthesises  */
-        /* an alpha channel needs the answer -- PNG's tRNS paths do, and so   */
-        /* do PNG encode and GIF.  The alternative was a private copy per     */
-        /* codec, which is how one of them eventually gets 255 where it       */
-        /* needed 65535.  Additive: nothing that compiled before changes.     */
+        /* PUBLIC, because the question "what value means opaque at this      */
+        /* sample width?" belongs to the type that owns the sample width, and */
+        /* PngCodec.cs and GifCodec.cs both need the answer.  The alternative */
+        /* is a private copy per codec, which is how one of them eventually   */
+        /* gets 255 where it needed 65535.                                    */
         /*--------------------------------------------------------------------*/
 
         public const int IMG_OPAQUE_8  = 255;            // 0xFF
         public const int IMG_OPAQUE_16 = 65535;          // 0xFFFF
 
-        /*--------------------------------------------------------------------*/
-        /* IMG_TryConvertChannels:                                            */
-        /*                                                                    */
-        /* Produces a NEW buffer holding the same image with a different      */
-        /* channel count -- grayscale to RGB, RGBA to RGB, and every other    */
-        /* combination of 1, 2, 3 and 4.  The sample depth is unchanged.      */
-        /*                                                                    */
-        /* Transcoded from stb_image.h v2.30 (nothings/stb, commit 2c980bb5), */
-        /* its stbi__convert_format and stbi__convert_format16 combination    */
-        /* tables.  The twelve cases below are stb's twelve cases in stb's    */
-        /* order, so the two can be read side by side.  stb is dual-licensed  */
-        /* MIT or public domain, satisfying both arms of this file's licence. */
-        /*                                                                    */
-        /* WHY EVERY CODEC NEEDS THIS.  A decoder produces whatever the file  */
-        /* contained -- PNG alone can hand back any of the four -- while a    */
-        /* consumer usually wants one specific shape, and the GDI+ oracle     */
-        /* compares only RGBA against RGBA.  Without a shared conversion,     */
-        /* each codec would grow its own, they would disagree about the luma  */
-        /* weights, and comparisons between them would start failing for      */
-        /* reasons that had nothing to do with the codecs.                    */
-        /*                                                                    */
-        /* ALPHA IS SYNTHESISED AS FULLY OPAQUE when adding a channel that    */
-        /* the source did not have, which is the only defensible answer: an   */
-        /* image without an alpha channel is an image where every pixel is    */
-        /* opaque.                                                            */
-        /*                                                                    */
-        /* COLOUR IS DISCARDED, NOT AVERAGED, when dropping alpha; and colour */
-        /* becomes luminance when dropping to grayscale.  Neither is          */
-        /* reversible, which is why this returns a new buffer rather than     */
-        /* converting in place -- a caller that still needs the original has  */
-        /* it.                                                                */
-        /*                                                                    */
-        /* Converting to the SAME channel count is legal and returns a copy.  */
-        /* A copy rather than the same reference, so a caller can always      */
-        /* treat the result as its own to modify without having to know       */
-        /* whether a conversion actually happened.                            */
-        /*                                                                    */
-        /* Arguments:                                                         */
-        /*     imgIn         : Source buffer.  Must be valid per              */
-        /*                     IMG_TryValidate; not modified.                 */
-        /*     iNewChannels  : Desired channel count, one of the              */
-        /*                     IMG_CHANNELS_* values.                         */
-        /*     imgOut        : Receives the converted buffer; null on         */
-        /*                     failure.                                       */
-        /*     sReason       : Receives "" on success, or the cause.          */
-        /*                                                                    */
-        /* Returns:                                                           */
-        /*     bool          : true when imgOut holds the converted image.    */
-        /*--------------------------------------------------------------------*/
+        /*---------------------------------------------------------------------*/
+        /* IMG_TryConvertChannels:                                             */
+        /*                                                                     */
+        /* Produces a NEW buffer holding the same image with a different       */
+        /* channel count -- grayscale to RGB, RGBA to RGB, and every other     */
+        /* combination of 1, 2, 3 and 4.  The sample depth is unchanged.       */
+        /*                                                                     */
+        /* Transcoded from stb_image.h v2.30 (nothings/stb, commit 2c980bb5),  */
+        /* its stbi__convert_format and stbi__convert_format16 combination     */
+        /* tables.  The twelve cases below are stb's twelve, tested by source  */
+        /* channel count where stb lists 3 to 4 before 3 to 1 and 4 to 3       */
+        /* last.  stb is dual-licensed MIT or public domain, either of which   */
+        /* permits its use under this file's MIT OR GPL-2.0-or-later.          */
+        /*                                                                     */
+        /* WHY EVERY CODEC NEEDS THIS.  A decoder produces whatever the file   */
+        /* contained -- PNG alone can hand back any of the four -- while a     */
+        /* consumer usually wants one specific shape.  Without a shared        */
+        /* conversion, each codec would grow its own, and they would disagree  */
+        /* about the luma weights.                                             */
+        /*                                                                     */
+        /* ALPHA IS SYNTHESISED AS FULLY OPAQUE when adding a channel that     */
+        /* the source did not have, which is the only defensible answer: an    */
+        /* image without an alpha channel is an image where every pixel is     */
+        /* opaque.                                                             */
+        /*                                                                     */
+        /* ALPHA IS DISCARDED, NOT BLENDED AGAINST ANYTHING, when dropping it; */
+        /* and color becomes luminance when dropping to grayscale.  Neither    */
+        /* is reversible, which is why this returns a new buffer rather than   */
+        /* converting in place -- a caller that still needs the original has   */
+        /* it.                                                                 */
+        /*                                                                     */
+        /* Converting to the SAME channel count is legal and returns a copy.   */
+        /* A copy rather than the same reference, so a caller can always       */
+        /* treat the result as its own to modify without having to know        */
+        /* whether a conversion actually happened.                             */
+        /*                                                                     */
+        /* THE ALLOCATING FORM, kept for every existing caller:                */
+        /* IMG_TryConvertChannelsSizes makes every refusal, IMG_TryAllocate    */
+        /* makes the destination, and IMG_TryConvertChannelsInto, the one      */
+        /* implementation, converts into it.                                   */
+        /*                                                                     */
+        /* Arguments:                                                          */
+        /*     imgIn         : Source buffer.  Must be valid per               */
+        /*                     IMG_TryValidate; not modified.                  */
+        /*     iNewChannels  : Desired channel count, one of the               */
+        /*                     IMG_CHANNELS_* values.                          */
+        /*     imgOut        : Receives the converted buffer; null on          */
+        /*                     failure.                                        */
+        /*     sReason       : Receives "" on success, or the cause.           */
+        /*                                                                     */
+        /* Returns:                                                            */
+        /*     bool          : true when imgOut holds the converted image;     */
+        /*                     false when the source is malformed, the target  */
+        /*                     count invalid, or the new buffer could not be   */
+        /*                     allocated (too many samples, or no memory).     */
+        /*---------------------------------------------------------------------*/
 
-        public static bool IMG_TryConvertChannels(ImageBuffer imgIn, int iNewChannels,
-                                                  out ImageBuffer imgOut, out string sReason)
+        public static bool IMG_TryConvertChannels(IMG_clsBuffer imgIn, int iNewChannels,
+                                                  out IMG_clsBuffer imgOut, out string sReason)
         {
-            ImageBuffer imgNew;
-            int         iPixels;
-            int         iSrcChannels;
-            int         iOpaque;
-            int         iSrc;
-            int         iDst;
-            int         iLuma;
-            int         i;
-            int         c;
+            IMG_clsBuffer imgNew;
+            int           iSamples;
 
-            imgOut  = null;
-            sReason = "";
+            /* Fail closed, as IMG_TryAllocate does. */
+            imgOut = null;
+
+            /* Every refusal the conversion makes, in the order and words it     */
+            /* always made them, before anything is allocated.  The count it     */
+            /* reports is the allocator's own product, so it is not used here.   */
+            if (!IMG_TryConvertChannelsSizes(imgIn, iNewChannels, out iSamples, out sReason))
+            {   /* Refused; the reason stands. */
+                return(false);
+            }
+
+            if (!IMG_TryAllocate(imgIn.IMG_iWidth, imgIn.IMG_iHeight, iNewChannels,
+                                 imgIn.IMG_iBitsPerSample, out imgNew, out sReason))
+            {   /* The destination was refused -- no memory for it, the size   */
+                /* having been proved by Sizes; the allocator says why.        */
+                return(false);
+            }
+
+            /* The one implementation, into the new picture.  A fresh picture   */
+            /* of the source's size and depth passes every check it makes, so   */
+            /* this refusal is a guard; its reason is kept if it ever fires.    */
+            if (!IMG_TryConvertChannelsInto(imgIn, imgNew, out sReason))
+            {   /* Refused: nothing is handed over. */
+                return(false);
+            }
+
+            /* Handed over only once every pixel is converted. */
+            imgOut = imgNew;
+
+            /* A new buffer of the requested shape, holding the same image. */
+            return(true);
+        }
+
+        /*----------------------------------------------------------------------*/
+        /* IMG_TryConvertChannelsSizes:                                         */
+        /*                                                                      */
+        /* Every refusal IMG_TryConvertChannels makes, without converting or    */
+        /* allocating anything, and how many samples the converted picture      */
+        /* holds: what a caller of IMG_TryConvertChannelsInto allocates for     */
+        /* the destination's live array.  The refusals are the allocating       */
+        /* form's own, in its order and its words: a source IMG_TryValidate     */
+        /* rejects, a target count outside 1 to 4, and a product of width,      */
+        /* height and the target count past the largest array, worded as        */
+        /* IMG_TryAllocate words it.                                            */
+        /*                                                                      */
+        /* Arguments:                                                           */
+        /*     imgIn        : Source buffer; must be valid per IMG_TryValidate. */
+        /*     iNewChannels : Desired channel count, one of the IMG_CHANNELS_*  */
+        /*                    values.                                           */
+        /*     iSamples     : Receives width x height x iNewChannels; 0 on      */
+        /*                    refusal.                                          */
+        /*     sReason      : Receives "" or why the conversion would be        */
+        /*                    refused.                                          */
+        /*                                                                      */
+        /* Returns:                                                             */
+        /*     bool : true when the conversion is possible and the count was    */
+        /*            given.                                                    */
+        /*----------------------------------------------------------------------*/
+
+        public static bool IMG_TryConvertChannelsSizes(IMG_clsBuffer imgIn, int iNewChannels,
+                                                       out int iSamples, out string sReason)
+        {
+            long lSamples;
+
+            /* Fail closed: no count unless every check below passes. */
+            iSamples = 0;
+            sReason  = "";
 
             if (!IMG_TryValidate(imgIn, out sReason))
             {   /* Source is malformed; pass the validator's own reason up unchanged. */
@@ -545,12 +646,127 @@ namespace GraphicsEncDec
                 return(false);
             }
 
-            if (!IMG_TryAllocate(imgIn.IMG_iWidth, imgIn.IMG_iHeight, iNewChannels,
-                                 imgIn.IMG_iBitsPerSample, out imgNew, out sReason))
-            {   /* The destination geometry was rejected; the allocator says why. */
+            /* The destination's sample count in a long, as IMG_TryAllocate   */
+            /* forms it: the source's sides are each legal, but a wider       */
+            /* target can push their product past the largest array.          */
+            lSamples = (long)imgIn.IMG_iWidth * (long)imgIn.IMG_iHeight * (long)iNewChannels;
+
+            if (lSamples > (long)int.MaxValue)
+            {   /* The product does not fit one array; the allocator's words. */
+                sReason = "image needs " + lSamples.ToString() + " samples, which exceeds the maximum array length";
                 return(false);
             }
 
+            /* The count, now known to fit. */
+            iSamples = (int)lSamples;
+
+            /* The conversion can be made into a picture of that many samples. */
+            return(true);
+        }
+
+        /*---------------------------------------------------------------------*/
+        /* IMG_TryConvertChannelsInto:                                         */
+        /*                                                                     */
+        /* The channel conversion of IMG_TryConvertChannels -- every one of    */
+        /* the twelve combinations and the same-count copy, with its alpha and */
+        /* luma rules -- written into a picture the CALLER supplies, so a      */
+        /* caller that converts often keeps one destination and allocates      */
+        /* nothing here.  The destination's channel count IS the target.  Its  */
+        /* width, height and depth must equal the source's; its live array may */
+        /* be longer than its geometry needs (IMG_TryValidate accepts that),   */
+        /* and only the geometry's samples are written, so the rest is left as */
+        /* it was.                                                             */
+        /*                                                                     */
+        /* THE TWO ARRAYS MUST NOT BE THE SAME ARRAY, and that is refused:     */
+        /* widening writes ahead of the reads still to come, so converting a   */
+        /* picture over itself would read samples it had already overwritten.  */
+        /* Managed arrays cannot partly overlap, so sharing means the same     */
+        /* array object.                                                       */
+        /*                                                                     */
+        /* Arguments:                                                          */
+        /*     imgIn   : Source buffer; must be valid per IMG_TryValidate; not */
+        /*               modified.                                             */
+        /*     imgOut  : Destination picture, valid per IMG_TryValidate, of    */
+        /*               the source's width, height and depth; its samples are */
+        /*               overwritten.  A null throws ArgumentNullException.    */
+        /*     sReason : Receives "" or why the conversion was refused.        */
+        /*                                                                     */
+        /* Returns:                                                            */
+        /*     bool : true when every pixel was converted into imgOut.  On     */
+        /*            false nothing has been written.                          */
+        /*---------------------------------------------------------------------*/
+
+        public static bool IMG_TryConvertChannelsInto(IMG_clsBuffer imgIn, IMG_clsBuffer imgOut,
+                                                      out string sReason)
+        {
+            string sFinding;
+            bool   bShared;
+            int    iSamples;
+            int    iNewChannels;
+            int    iPixels;
+            int    iSrcChannels;
+            int    iOpaque;
+            int    iSrc;
+            int    iDst;
+            int    iLuma;
+            int    i;
+            int    c;
+
+            if (imgOut == null)
+            {   /* A missing destination is a caller's bug: it throws. */
+                throw new ArgumentNullException("imgOut");
+            }
+
+            /* The source, the target count and its product, refused exactly    */
+            /* as the allocating form refuses them; the destination's channel   */
+            /* count is the target.                                             */
+            iNewChannels = imgOut.IMG_iChannels;
+
+            if (!IMG_TryConvertChannelsSizes(imgIn, iNewChannels, out iSamples, out sReason))
+            {   /* Refused; the reason stands. */
+                return(false);
+            }
+
+            /* The destination must itself be sound before it is written: its   */
+            /* geometry legal and its live array at least that geometry's.      */
+            if (!IMG_TryValidate(imgOut, out sFinding))
+            {   /* Named as the destination, with the validator's own finding. */
+                sReason = "the destination picture: " + sFinding;
+                return(false);
+            }
+
+            if (imgOut.IMG_iWidth != imgIn.IMG_iWidth || imgOut.IMG_iHeight != imgIn.IMG_iHeight ||
+                imgOut.IMG_iBitsPerSample != imgIn.IMG_iBitsPerSample)
+            {   /* A conversion changes the channels only; any other difference   */
+                /* is a caller's mismatch, and walking it would run past one.     */
+                sReason = "the destination is " + imgOut.IMG_iWidth.ToString() + "x" +
+                          imgOut.IMG_iHeight.ToString() + " at " + imgOut.IMG_iBitsPerSample.ToString() +
+                          " bits; the source is " + imgIn.IMG_iWidth.ToString() + "x" +
+                          imgIn.IMG_iHeight.ToString() + " at " + imgIn.IMG_iBitsPerSample.ToString() + " bits";
+                return(false);
+            }
+
+            /* The same live array on both sides is the one way they can share   */
+            /* storage; the depths are equal, so one comparison of that          */
+            /* depth's arrays says it.                                           */
+            if (imgIn.IMG_iBitsPerSample == IMG_BITS_8)
+            {   /* Eight-bit: the byte arrays are live. */
+                bShared = ReferenceEquals(imgIn.IMG_arrSamples8, imgOut.IMG_arrSamples8);
+            }
+            else
+            {   /* Sixteen-bit: the ushort arrays are live instead. */
+                bShared = ReferenceEquals(imgIn.IMG_arrSamples16, imgOut.IMG_arrSamples16);
+            }
+
+            if (bShared)
+            {   /* The destination is the source's own array: refused, as this   */
+                /* function's header explains, before any sample is written.     */
+                sReason = "the destination's samples are the source's; a conversion needs separate storage";
+                return(false);
+            }
+
+            /* The pixel count cannot overflow: a validated source holds at   */
+            /* least this many samples in one array.                          */
             iPixels      = imgIn.IMG_iWidth * imgIn.IMG_iHeight;
             iSrcChannels = imgIn.IMG_iChannels;
 
@@ -563,6 +779,7 @@ namespace GraphicsEncDec
                 iOpaque = IMG_OPAQUE_16;
             }
 
+            /* Conversion preserves the source's pixel order. */
             for (i = 0; i < iPixels; i++)
             {   /* One pixel per iteration.  The index arithmetic is hoisted    */
                 /* out of the per-channel work below because the two strides    */
@@ -575,97 +792,95 @@ namespace GraphicsEncDec
                 {   /* No conversion: copy the pixel's samples straight across. */
                     for (c = 0; c < iSrcChannels; c++)
                     {   /* Same count, same order, same values. */
-                        IMG_PutSample(imgNew, iDst + c, IMG_GetSample(imgIn, iSrc + c));
+                        Img_PutSample(imgOut, iDst + c, Img_GetSample(imgIn, iSrc + c));
                     }
                 }
                 else if (iSrcChannels == IMG_CHANNELS_GRAY && iNewChannels == IMG_CHANNELS_GRAY_ALPHA)
                 {   /* 1 to 2: keep the grey, add an opaque alpha. */
-                    IMG_PutSample(imgNew, iDst,     IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 1, iOpaque);
+                    Img_PutSample(imgOut, iDst,     Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 1, iOpaque);
                 }
                 else if (iSrcChannels == IMG_CHANNELS_GRAY && iNewChannels == IMG_CHANNELS_RGB)
-                {   /* 1 to 3: the grey value becomes all three colour channels. */
-                    IMG_PutSample(imgNew, iDst,     IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 1, IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 2, IMG_GetSample(imgIn, iSrc));
+                {   /* 1 to 3: the grey value becomes all three color channels. */
+                    Img_PutSample(imgOut, iDst,     Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 1, Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 2, Img_GetSample(imgIn, iSrc));
                 }
                 else if (iSrcChannels == IMG_CHANNELS_GRAY && iNewChannels == IMG_CHANNELS_RGBA)
-                {   /* 1 to 4: grey into all three colours, plus opaque alpha. */
-                    IMG_PutSample(imgNew, iDst,     IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 1, IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 2, IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 3, iOpaque);
+                {   /* 1 to 4: grey into all three colors, plus opaque alpha. */
+                    Img_PutSample(imgOut, iDst,     Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 1, Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 2, Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 3, iOpaque);
                 }
                 else if (iSrcChannels == IMG_CHANNELS_GRAY_ALPHA && iNewChannels == IMG_CHANNELS_GRAY)
                 {   /* 2 to 1: keep the grey, discard the alpha. */
-                    IMG_PutSample(imgNew, iDst, IMG_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst, Img_GetSample(imgIn, iSrc));
                 }
                 else if (iSrcChannels == IMG_CHANNELS_GRAY_ALPHA && iNewChannels == IMG_CHANNELS_RGB)
-                {   /* 2 to 3: grey into all three colours, alpha discarded. */
-                    IMG_PutSample(imgNew, iDst,     IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 1, IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 2, IMG_GetSample(imgIn, iSrc));
+                {   /* 2 to 3: grey into all three colors, alpha discarded. */
+                    Img_PutSample(imgOut, iDst,     Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 1, Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 2, Img_GetSample(imgIn, iSrc));
                 }
                 else if (iSrcChannels == IMG_CHANNELS_GRAY_ALPHA && iNewChannels == IMG_CHANNELS_RGBA)
-                {   /* 2 to 4: grey into all three colours, alpha carried across. */
-                    IMG_PutSample(imgNew, iDst,     IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 1, IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 2, IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 3, IMG_GetSample(imgIn, iSrc + 1));
+                {   /* 2 to 4: grey into all three colors, alpha carried across. */
+                    Img_PutSample(imgOut, iDst,     Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 1, Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 2, Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 3, Img_GetSample(imgIn, iSrc + 1));
                 }
                 else if (iSrcChannels == IMG_CHANNELS_RGB && iNewChannels == IMG_CHANNELS_GRAY)
-                {   /* 3 to 1: colour collapses to weighted luminance. */
-                    iLuma = IMG_ComputeLuma(IMG_GetSample(imgIn, iSrc),
-                                            IMG_GetSample(imgIn, iSrc + 1),
-                                            IMG_GetSample(imgIn, iSrc + 2));
-                    IMG_PutSample(imgNew, iDst, iLuma);
+                {   /* 3 to 1: color collapses to weighted luminance. */
+                    iLuma = Img_ComputeLuma(Img_GetSample(imgIn, iSrc),
+                                            Img_GetSample(imgIn, iSrc + 1),
+                                            Img_GetSample(imgIn, iSrc + 2));
+                    Img_PutSample(imgOut, iDst, iLuma);
                 }
                 else if (iSrcChannels == IMG_CHANNELS_RGB && iNewChannels == IMG_CHANNELS_GRAY_ALPHA)
                 {   /* 3 to 2: luminance plus a synthesised opaque alpha. */
-                    iLuma = IMG_ComputeLuma(IMG_GetSample(imgIn, iSrc),
-                                            IMG_GetSample(imgIn, iSrc + 1),
-                                            IMG_GetSample(imgIn, iSrc + 2));
-                    IMG_PutSample(imgNew, iDst,     iLuma);
-                    IMG_PutSample(imgNew, iDst + 1, iOpaque);
+                    iLuma = Img_ComputeLuma(Img_GetSample(imgIn, iSrc),
+                                            Img_GetSample(imgIn, iSrc + 1),
+                                            Img_GetSample(imgIn, iSrc + 2));
+                    Img_PutSample(imgOut, iDst,     iLuma);
+                    Img_PutSample(imgOut, iDst + 1, iOpaque);
                 }
                 else if (iSrcChannels == IMG_CHANNELS_RGB && iNewChannels == IMG_CHANNELS_RGBA)
-                {   /* 3 to 4: colours unchanged, opaque alpha appended. */
-                    IMG_PutSample(imgNew, iDst,     IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 1, IMG_GetSample(imgIn, iSrc + 1));
-                    IMG_PutSample(imgNew, iDst + 2, IMG_GetSample(imgIn, iSrc + 2));
-                    IMG_PutSample(imgNew, iDst + 3, iOpaque);
+                {   /* 3 to 4: colors unchanged, opaque alpha appended. */
+                    Img_PutSample(imgOut, iDst,     Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 1, Img_GetSample(imgIn, iSrc + 1));
+                    Img_PutSample(imgOut, iDst + 2, Img_GetSample(imgIn, iSrc + 2));
+                    Img_PutSample(imgOut, iDst + 3, iOpaque);
                 }
                 else if (iSrcChannels == IMG_CHANNELS_RGBA && iNewChannels == IMG_CHANNELS_GRAY)
-                {   /* 4 to 1: luminance of the colour channels; alpha discarded. */
-                    iLuma = IMG_ComputeLuma(IMG_GetSample(imgIn, iSrc),
-                                            IMG_GetSample(imgIn, iSrc + 1),
-                                            IMG_GetSample(imgIn, iSrc + 2));
-                    IMG_PutSample(imgNew, iDst, iLuma);
+                {   /* 4 to 1: luminance of the color channels; alpha discarded. */
+                    iLuma = Img_ComputeLuma(Img_GetSample(imgIn, iSrc),
+                                            Img_GetSample(imgIn, iSrc + 1),
+                                            Img_GetSample(imgIn, iSrc + 2));
+                    Img_PutSample(imgOut, iDst, iLuma);
                 }
                 else if (iSrcChannels == IMG_CHANNELS_RGBA && iNewChannels == IMG_CHANNELS_GRAY_ALPHA)
                 {   /* 4 to 2: luminance, with the original alpha carried across. */
-                    iLuma = IMG_ComputeLuma(IMG_GetSample(imgIn, iSrc),
-                                            IMG_GetSample(imgIn, iSrc + 1),
-                                            IMG_GetSample(imgIn, iSrc + 2));
-                    IMG_PutSample(imgNew, iDst,     iLuma);
-                    IMG_PutSample(imgNew, iDst + 1, IMG_GetSample(imgIn, iSrc + 3));
+                    iLuma = Img_ComputeLuma(Img_GetSample(imgIn, iSrc),
+                                            Img_GetSample(imgIn, iSrc + 1),
+                                            Img_GetSample(imgIn, iSrc + 2));
+                    Img_PutSample(imgOut, iDst,     iLuma);
+                    Img_PutSample(imgOut, iDst + 1, Img_GetSample(imgIn, iSrc + 3));
                 }
                 else
-                {   /* The only combination left is 4 to 3: colours kept, alpha dropped. */
-                    IMG_PutSample(imgNew, iDst,     IMG_GetSample(imgIn, iSrc));
-                    IMG_PutSample(imgNew, iDst + 1, IMG_GetSample(imgIn, iSrc + 1));
-                    IMG_PutSample(imgNew, iDst + 2, IMG_GetSample(imgIn, iSrc + 2));
+                {   /* The only combination left is 4 to 3: colors kept, alpha dropped. */
+                    Img_PutSample(imgOut, iDst,     Img_GetSample(imgIn, iSrc));
+                    Img_PutSample(imgOut, iDst + 1, Img_GetSample(imgIn, iSrc + 1));
+                    Img_PutSample(imgOut, iDst + 2, Img_GetSample(imgIn, iSrc + 2));
                 }
             }
 
-            imgOut = imgNew;
-
-            /* A new buffer of the requested shape, holding the same image. */
+            /* Every pixel of the picture is now in the caller's destination. */
             return(true);
         }
 
         /*--------------------------------------------------------------------*/
-        /* IMG_ComputeLuma:                                                   */
+        /* Img_ComputeLuma:                                                   */
         /*                                                                    */
         /* Collapses red, green and blue into a single luminance sample using */
         /* the BT.601 integer weights.  See the constants above for why these */
@@ -680,7 +895,7 @@ namespace GraphicsEncDec
         /*     int     : The luminance, in the same range as the inputs.      */
         /*--------------------------------------------------------------------*/
 
-        private static int IMG_ComputeLuma(int iRed, int iGreen, int iBlue)
+        private static int Img_ComputeLuma(int iRed, int iGreen, int iBlue)
         {
             /* Weights sum to 256, so the shift is an exact divide by their   */
             /* total and the result cannot leave the input range.             */
@@ -690,13 +905,14 @@ namespace GraphicsEncDec
         }
 
         /*--------------------------------------------------------------------*/
-        /* IMG_GetSample:                                                     */
+        /* Img_GetSample:                                                     */
         /*                                                                    */
         /* Reads one sample by flat index from whichever array the buffer's   */
         /* depth makes live, returning it as an int so callers do not branch  */
         /* on depth themselves.                                               */
         /*                                                                    */
-        /* This is what keeps IMG_TryConvertChannels a single set of twelve   */
+        /* This is what keeps the channel conversion                          */
+        /* (IMG_TryConvertChannelsInto and its cover) a single set of twelve  */
         /* cases rather than two near-identical sets -- which is exactly the  */
         /* duplication that lets an 8-bit fix miss its 16-bit twin.  The cost */
         /* is one branch per sample; the conversion is not an inner loop that */
@@ -713,7 +929,7 @@ namespace GraphicsEncDec
         /*     int     : The sample value, 0..255 or 0..65535 by depth.       */
         /*--------------------------------------------------------------------*/
 
-        private static int IMG_GetSample(ImageBuffer imgIn, int iIndex)
+        private static int Img_GetSample(IMG_clsBuffer imgIn, int iIndex)
         {
             if (imgIn.IMG_iBitsPerSample == IMG_BITS_8)
             {   /* Eight-bit: the byte array is the live one. */
@@ -725,10 +941,10 @@ namespace GraphicsEncDec
         }
 
         /*--------------------------------------------------------------------*/
-        /* IMG_PutSample:                                                     */
+        /* Img_PutSample:                                                     */
         /*                                                                    */
         /* Writes one sample by flat index into whichever array the buffer's  */
-        /* depth makes live.  The counterpart of IMG_GetSample and paired     */
+        /* depth makes live.  The counterpart of Img_GetSample and paired     */
         /* with it for the same reason.                                       */
         /*                                                                    */
         /* Bounds are not checked; the caller has already established them.   */
@@ -745,7 +961,7 @@ namespace GraphicsEncDec
         /*     void    : The sample is stored.                                */
         /*--------------------------------------------------------------------*/
 
-        private static void IMG_PutSample(ImageBuffer imgIo, int iIndex, int iValue)
+        private static void Img_PutSample(IMG_clsBuffer imgIo, int iIndex, int iValue)
         {
             if (imgIo.IMG_iBitsPerSample == IMG_BITS_8)
             {   /* Eight-bit: store into the byte array. */

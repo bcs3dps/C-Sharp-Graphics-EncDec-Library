@@ -1,10 +1,13 @@
 @echo off
-REM =============================================================================
+REM -----------------------------------------------------------------------------
+REM SPDX-License-Identifier: MIT OR GPL-2.0-or-later
+REM Copyright (c) 2026 B. C. Services
+REM -----------------------------------------------------------------------------
 REM compile-lib.bat -- build GraphicsEncDecLib.dll and nothing else
-REM =============================================================================
+REM -----------------------------------------------------------------------------
 REM This is the build a CONSUMER of the library wants: one target, the library
 REM itself, referencing System.dll and nothing more.  It needs only the src\
-REM tree -- no test harness, no fixtures, no tooling.
+REM tree.
 REM
 REM   GraphicsEncDecLib.dll    pure managed.  References System.dll and NOTHING
 REM                            else.  A stray System.Drawing or P/Invoke is a
@@ -12,7 +15,7 @@ REM                            COMPILE ERROR here rather than a runtime surprise
 REM                            on a platform that has no GDI+, which is the
 REM                            whole reason this target is built on its own.
 REM
-REM Most consumers will not use this script at all -- the library is fourteen
+REM Most consumers will not use this script at all -- the library is sixteen
 REM .cs files and drops straight into an existing project.  It is supplied so
 REM that "does this still build clean, standalone, with no GDI+" has a
 REM one-command answer.
@@ -20,25 +23,27 @@ REM
 REM Usage:  compile-lib.bat            release build
 REM         compile-lib.bat DEBUG=1    debug build (defines DEBUG)
 REM
-REM A DEBUG=1 argument does NOT survive being passed from a POSIX shell
-REM (Git Bash, WSL): cmd.exe treats '=' as an argument delimiter, so it
-REM arrives split into two arguments.  Invoke this script from a native cmd
-REM prompt, or from a small wrapper that reads the argument out of a file.
+REM A DEBUG=1 argument passed from a POSIX shell (Git Bash, WSL) arrives
+REM split in two, as cmd.exe treats '=' as an argument delimiter; the debug
+REM switch below accepts that form as well as the native one.
 REM
 REM DO NOT trust the "BUILD SUCCESSFUL" banner on its own.  An intermediate
 REM command can zero %errorlevel% after csc has failed, which is why the csc
 REM result is captured into a named variable the instant it returns, and why
 REM the caller should still check the output timestamp.
-REM =============================================================================
+REM -----------------------------------------------------------------------------
 
+REM The banner.
 echo.
 echo ============================================
 echo  GraphicsEncDecLib -- library only
 echo ============================================
 echo.
 
-REM Ensure we are in the project root regardless of how this was invoked.
-cd /d "%~dp0"
+REM The library's own folder, wherever this was invoked from: every path
+REM below is relative to it.  pushd, so each exit below can popd the caller
+REM back to the folder it was in.
+pushd "%~dp0"
 
 REM ---------------------------------------------------------------------------
 REM Debug switch.  Both spellings are checked: cmd.exe passes DEBUG=1 as ONE
@@ -61,9 +66,11 @@ if exist "%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe" (
 ) else (
     echo ERROR: Could not find csc.exe
     echo Make sure .NET Framework 4.5+ is installed.
+    popd
     exit /b 1
 )
 
+REM The compiler found, said.
 echo Using compiler: %CSC%
 echo.
 
@@ -76,9 +83,9 @@ REM missing, which is a loud and immediate failure rather than a stray or
 REM half-finished .cs being swept silently into the build by a wildcard.
 REM
 REM THIS LIST MUST MATCH compile-lib.sh's, and both must match any other
-REM build that compiles these sources.  A file
-REM added to one and not the others is the one failure mode this arrangement
-REM has; the counts are verified against each other rather than trusted.
+REM build that compiles these sources.  A file added to one and not the
+REM others is the one failure mode this arrangement has, so when a file is
+REM added the lists are compared name by name, not by their counts alone.
 REM ---------------------------------------------------------------------------
 set SRCLIB=src\Core\Adler32.cs
 set SRCLIB=%SRCLIB% src\Core\ByteReader.cs
@@ -87,6 +94,8 @@ set SRCLIB=%SRCLIB% src\Core\Crc32.cs
 set SRCLIB=%SRCLIB% src\Core\ImageBuffer.cs
 set SRCLIB=%SRCLIB% src\Core\ImageDecoderDispatch.cs
 set SRCLIB=%SRCLIB% src\Core\ImageFrameSet.cs
+set SRCLIB=%SRCLIB% src\Core\ZlibDeflate.cs
+set SRCLIB=%SRCLIB% src\Core\ZlibInflate.cs
 set SRCLIB=%SRCLIB% src\Core\ZlibStreamCodec.cs
 set SRCLIB=%SRCLIB% src\Codecs\BmpCodec.cs
 set SRCLIB=%SRCLIB% src\Codecs\GifCodec.cs
@@ -115,9 +124,13 @@ echo Building GraphicsEncDecLib.dll
     /nologo ^
     %DEFINES% ^
     %SRCLIB%
+
+REM csc's result captured at once, before any other command can reset it;
+REM a failure goes to the error exit.
 set ERR_LIB=%errorlevel%
 if not "%ERR_LIB%"=="0" goto :error
 
+REM Built: the success banner and exit 0.
 echo.
 echo ============================================
 echo  BUILD SUCCESSFUL
@@ -125,13 +138,16 @@ echo  Output: GraphicsEncDecLib.dll
 echo ============================================
 echo.
 echo Verify by the OUTPUT TIMESTAMP, not by this banner.
+popd
 exit /b 0
 
 :error
+REM The compile failed: the failure banner and exit 1.
 echo.
 echo ============================================
 echo  BUILD FAILED
 echo  Check the errors above and fix them.
 echo ============================================
 echo.
+popd
 exit /b 1

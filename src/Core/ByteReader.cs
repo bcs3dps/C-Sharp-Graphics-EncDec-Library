@@ -8,7 +8,7 @@
 /* ByteReader.cs -- bounds-checked sequential reads over a window   (BYTER_)  */
 /*----------------------------------------------------------------------------*/
 /* Every decoder in this library parses a byte stream, and every one of them  */
-/* is fed hostile or truncated input as a matter of routine.  This class is   */
+/* is fed damaged or truncated input as a matter of routine.  This class is   */
 /* the single place where "is there another byte" is answered, so that the    */
 /* codecs above it can be written as a sequence of reads that either all      */
 /* succeed or stop cleanly at the first one that cannot.                      */
@@ -39,25 +39,31 @@
 /* window into it, so decoding a thumbnail embedded in a multi-megabyte gcode */
 /* buffer costs nothing but the reader object.  The caller therefore must not */
 /* mutate the array while a reader is live over it -- stated here because     */
-/* nothing in the type can enforce it.                                        */
+/* nothing in the type can enforce it.  A BYTER_TryReadInto destination that  */
+/* overlaps the source is the exception, and is allowed: it changes the bytes */
+/* later reads see.                                                           */
 /*                                                                            */
 /* PORTABILITY: pure array indexing and integer arithmetic.  No BitConverter, */
-/* whose byte order follows the HOST and would silently do the wrong thing on */
-/* a big-endian machine -- the shifts below are explicit for that reason.     */
+/* whose byte order follows the HOST and would silently do the wrong thing    */
+/* wherever the host's order differs from the field's -- on a little-endian   */
+/* x86 or ARM for the big-endian fields of PNG, JPEG and QOI, on a big-endian */
+/* machine for the little-endian fields of GIF and BMP -- so the shifts below */
+/* are explicit for that reason.                                              */
 /*----------------------------------------------------------------------------*/
 
+/* The framework: Array.Copy and the exceptions a caller's own bug raises. */
 using System;
 
 namespace GraphicsEncDec
 {
     /*------------------------------------------------------------------------*/
-    /* ByteReader:                                                            */
+    /* BYTER_clsReader:                                                       */
     /* A cursor over a bounded window of a caller-owned byte array.  Sealed;  */
     /* the bounds discipline is the entire contract and a subclass that       */
     /* loosened it would defeat every codec's error handling at once.         */
     /*------------------------------------------------------------------------*/
 
-    public sealed class ByteReader
+    public sealed class BYTER_clsReader
     {
         /*--------------------------------------------------------------------*/
         /* The window and the cursor.  BYTER_iPos is an ABSOLUTE index into   */
@@ -73,7 +79,7 @@ namespace GraphicsEncDec
         private int             BYTER_iPos;              // absolute index of the next byte to read
 
         /*--------------------------------------------------------------------*/
-        /* ByteReader (constructor):                                          */
+        /* BYTER_clsReader (constructor):                                     */
         /*                                                                    */
         /* Opens a reader over a window of an existing array.  The window is  */
         /* validated here, once, so that no individual read has to consider   */
@@ -90,7 +96,8 @@ namespace GraphicsEncDec
         /* Arguments:                                                         */
         /*     arrData  : Buffer to read from.  Held, not copied.  Must not   */
         /*                be null, and must not be mutated while this reader  */
-        /*                is in use.                                          */
+        /*                is in use, but for an overlapping BYTER_TryReadInto */
+        /*                destination.                                        */
         /*     iOffset  : Absolute index of the window's first byte.          */
         /*     iLength  : Number of bytes in the window.  Zero is legal and   */
         /*                yields a reader that immediately reports empty.     */
@@ -99,7 +106,7 @@ namespace GraphicsEncDec
         /*     void     : A reader positioned at the window's first byte.     */
         /*--------------------------------------------------------------------*/
 
-        public ByteReader(byte[] arrData, int iOffset, int iLength)
+        public BYTER_clsReader(byte[] arrData, int iOffset, int iLength)
         {
             if (arrData == null)
             {   /* Caller bug: the entry points check this long before here. */
@@ -125,6 +132,9 @@ namespace GraphicsEncDec
                 throw new ArgumentOutOfRangeException("iLength");
             }
 
+            /* The window as absolute indexes, the cursor at its first byte.    */
+            /* The end cannot overflow an int: the test above bounded the sum   */
+            /* by the array's length.                                           */
             BYTER_arrData = arrData;
             BYTER_iStart  = iOffset;
             BYTER_iEnd    = iOffset + iLength;
@@ -179,10 +189,10 @@ namespace GraphicsEncDec
         /*--------------------------------------------------------------------*/
         /* BYTER_TrySeek:                                                     */
         /*                                                                    */
-        /* Moves the cursor to a window-relative offset.  Needed because      */
-        /* several formats carry explicit offsets: BMP's header points at its */
-        /* own pixel data, and a GIF or PNG parser sometimes has to return to */
-        /* a remembered position.                                             */
+        /* Moves the cursor to a window-relative offset.  Needed because a    */
+        /* format can carry explicit offsets: BMP's header points at its own  */
+        /* pixel data and palette, which is what BmpCodec.cs, the only        */
+        /* caller, uses this for.                                             */
         /*                                                                    */
         /* Arguments:                                                         */
         /*     iNewPos  : Window-relative offset to move to.  Seeking to      */
@@ -207,6 +217,7 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* Back to the absolute form the cursor is kept in. */
             BYTER_iPos = BYTER_iStart + iNewPos;
 
             /* The cursor is now at the requested window-relative offset. */
@@ -218,7 +229,7 @@ namespace GraphicsEncDec
         /*                                                                    */
         /* Advances the cursor without reading.  Formats are full of fields   */
         /* this library does not use -- PNG ancillary chunks, JPEG APPn       */
-        /* segments, BMP colour masks -- and skipping them is the common      */
+        /* segments, BMP color masks -- and skipping them is the common       */
         /* case, so it gets its own name rather than a discarded read.        */
         /*                                                                    */
         /* Arguments:                                                         */
@@ -243,6 +254,7 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* The test above kept this inside the window. */
             BYTER_iPos = BYTER_iPos + iCount;
 
             /* Advanced past iCount bytes without inspecting them. */
@@ -252,10 +264,10 @@ namespace GraphicsEncDec
         /*--------------------------------------------------------------------*/
         /* BYTER_TryPeekU8:                                                   */
         /*                                                                    */
-        /* Reads the next byte WITHOUT advancing the cursor.  Marker-driven   */
-        /* formats need this: a JPEG parser has to look at the byte after an  */
-        /* 0xFF to decide whether it is a marker, a stuffed zero, or padding, */
-        /* and only then decide whether to consume it.                        */
+        /* Reads the next byte WITHOUT advancing the cursor, for a format     */
+        /* that decides by a byte whether to consume it.  Part of the         */
+        /* reader's documented surface (the API reference's byte readers);    */
+        /* none of this library's own codecs needs to look ahead.             */
         /*                                                                    */
         /* Arguments:                                                         */
         /*     iValueOut  : Receives the byte as 0..255, or 0 on failure.     */
@@ -266,6 +278,8 @@ namespace GraphicsEncDec
 
         public bool BYTER_TryPeekU8(out int iValueOut)
         {
+            /* Zero until a byte is there, so a failed read hands back a         */
+            /* defined value; C# requires the assignment on every path anyway.   */
             iValueOut = 0;
 
             if (BYTER_Remaining() < 1)
@@ -273,6 +287,7 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* The byte under the cursor. */
             iValueOut = (int)BYTER_arrData[BYTER_iPos];
 
             /* Read but deliberately did NOT advance the cursor. */
@@ -299,6 +314,7 @@ namespace GraphicsEncDec
 
         public bool BYTER_TryReadU8(out int iValueOut)
         {
+            /* Zero until a byte is there, as in BYTER_TryPeekU8. */
             iValueOut = 0;
 
             if (BYTER_Remaining() < 1)
@@ -306,6 +322,7 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* The byte, then the cursor past it. */
             iValueOut  = (int)BYTER_arrData[BYTER_iPos];
             BYTER_iPos = BYTER_iPos + 1;
 
@@ -313,27 +330,30 @@ namespace GraphicsEncDec
             return(true);
         }
 
-        /*--------------------------------------------------------------------*/
-        /* BYTER_TryReadU16BE:                                                */
-        /*                                                                    */
-        /* Reads a sixteen-bit big-endian value -- most significant byte      */
-        /* first.  PNG, JPEG and QOI all use this order.                      */
-        /*                                                                    */
-        /* The shift is written out rather than using BitConverter, which     */
-        /* follows the HOST's byte order and would produce byte-swapped       */
-        /* results on a big-endian machine while working perfectly on x86.    */
-        /* That is a bug that cannot be found by testing on the machine it    */
-        /* was written on, so it is avoided by construction.                  */
-        /*                                                                    */
-        /* Arguments:                                                         */
-        /*     iValueOut  : Receives 0..65535, or 0 on failure.               */
-        /*                                                                    */
-        /* Returns:                                                           */
-        /*     bool       : true when two bytes were available and read.      */
-        /*--------------------------------------------------------------------*/
+        /*---------------------------------------------------------------------*/
+        /* BYTER_TryReadU16BE:                                                 */
+        /*                                                                     */
+        /* Reads a sixteen-bit big-endian value -- most significant byte       */
+        /* first.  PNG, JPEG and QOI all use this order.                       */
+        /*                                                                     */
+        /* The shift is written out rather than using BitConverter, which      */
+        /* follows the HOST's byte order: for this big-endian field it would   */
+        /* give byte-swapped results on a little-endian x86 or ARM and the     */
+        /* right ones only on a big-endian host, and the little-endian readers */
+        /* below would fail the other way round.  Code that worked on its      */
+        /* author's host could then break on another, so the order is fixed    */
+        /* by construction rather than left to the host.                       */
+        /*                                                                     */
+        /* Arguments:                                                          */
+        /*     iValueOut  : Receives 0..65535, or 0 on failure.                */
+        /*                                                                     */
+        /* Returns:                                                            */
+        /*     bool       : true when two bytes were available and read.       */
+        /*---------------------------------------------------------------------*/
 
         public bool BYTER_TryReadU16BE(out int iValueOut)
         {
+            /* Zero until the value is whole, as in BYTER_TryPeekU8. */
             iValueOut = 0;
 
             if (BYTER_Remaining() < 2)
@@ -341,9 +361,11 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* The first byte is the high one. */
             iValueOut = ((int)BYTER_arrData[BYTER_iPos] << 8) |
                          (int)BYTER_arrData[BYTER_iPos + 1];
 
+            /* Both bytes are spoken for. */
             BYTER_iPos = BYTER_iPos + 2;
 
             /* Two bytes consumed, high byte first. */
@@ -365,6 +387,7 @@ namespace GraphicsEncDec
 
         public bool BYTER_TryReadU16LE(out int iValueOut)
         {
+            /* Zero until the value is whole, as in BYTER_TryPeekU8. */
             iValueOut = 0;
 
             if (BYTER_Remaining() < 2)
@@ -372,9 +395,11 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* The first byte is the low one. */
             iValueOut = ((int)BYTER_arrData[BYTER_iPos + 1] << 8) |
                          (int)BYTER_arrData[BYTER_iPos];
 
+            /* Both bytes are spoken for. */
             BYTER_iPos = BYTER_iPos + 2;
 
             /* Two bytes consumed, low byte first. */
@@ -394,7 +419,7 @@ namespace GraphicsEncDec
         /* the obvious "if (length > remaining)" test PASSES, after which the */
         /* decoder allocates or indexes on a negative number.  Keeping it     */
         /* unsigned forces the caller to range-check it explicitly, which is  */
-        /* what a decoder should be doing with a length field from a hostile  */
+        /* what a decoder should be doing with a length field from a damaged  */
         /* file anyway.                                                       */
         /*                                                                    */
         /* Arguments:                                                         */
@@ -406,6 +431,7 @@ namespace GraphicsEncDec
 
         public bool BYTER_TryReadU32BE(out uint uValueOut)
         {
+            /* Zero until the value is whole, as in BYTER_TryPeekU8. */
             uValueOut = 0u;
 
             if (BYTER_Remaining() < 4)
@@ -413,11 +439,14 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* The first byte is the highest.  Each is cast to uint before   */
+            /* its shift, so the top byte cannot touch an int's sign.        */
             uValueOut = ((uint)BYTER_arrData[BYTER_iPos]     << 24) |
                         ((uint)BYTER_arrData[BYTER_iPos + 1] << 16) |
                         ((uint)BYTER_arrData[BYTER_iPos + 2] <<  8) |
                          (uint)BYTER_arrData[BYTER_iPos + 3];
 
+            /* All four bytes are spoken for. */
             BYTER_iPos = BYTER_iPos + 4;
 
             /* Four bytes consumed, most significant first. */
@@ -439,6 +468,7 @@ namespace GraphicsEncDec
 
         public bool BYTER_TryReadU32LE(out uint uValueOut)
         {
+            /* Zero until the value is whole, as in BYTER_TryPeekU8. */
             uValueOut = 0u;
 
             if (BYTER_Remaining() < 4)
@@ -446,11 +476,13 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* The first byte is the lowest; cast as BYTER_TryReadU32BE casts. */
             uValueOut = ((uint)BYTER_arrData[BYTER_iPos + 3] << 24) |
                         ((uint)BYTER_arrData[BYTER_iPos + 2] << 16) |
                         ((uint)BYTER_arrData[BYTER_iPos + 1] <<  8) |
                          (uint)BYTER_arrData[BYTER_iPos];
 
+            /* All four bytes are spoken for. */
             BYTER_iPos = BYTER_iPos + 4;
 
             /* Four bytes consumed, least significant first. */
@@ -461,9 +493,10 @@ namespace GraphicsEncDec
         /* BYTER_TryReadBytes:                                                */
         /*                                                                    */
         /* Reads a run of bytes into a NEW array.  Convenient where the run   */
-        /* is small and its lifetime is its own -- a PNG chunk type, a QOI    */
-        /* header's magic -- but it allocates, so a decoder copying pixel     */
-        /* data should use BYTER_TryReadInto instead.                         */
+        /* has a lifetime of its own -- GIF's signature and application       */
+        /* identifier, JPEG's APP tags, this library's callers -- but it      */
+        /* allocates, so a decoder copying pixel data should use              */
+        /* BYTER_TryReadInto instead.                                         */
         /*                                                                    */
         /* Arguments:                                                         */
         /*     iCount        : Bytes to read.  Zero yields an empty array and */
@@ -471,13 +504,16 @@ namespace GraphicsEncDec
         /*     arrValueOut   : Receives the new array, or null on failure.    */
         /*                                                                    */
         /* Returns:                                                           */
-        /*     bool          : true when iCount bytes were available.         */
+        /*     bool          : true when iCount bytes were available.  An     */
+        /*                     allocation failure throws                      */
+        /*                     OutOfMemoryException.                          */
         /*--------------------------------------------------------------------*/
 
         public bool BYTER_TryReadBytes(int iCount, out byte[] arrValueOut)
         {
             byte[] arrNew;
 
+            /* Null until the copy is whole, so a refusal hands nothing back. */
             arrValueOut = null;
 
             if (iCount < 0)
@@ -490,10 +526,14 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* The run in an array of its own, and the cursor past it.  The      */
+            /* tests above bound the size, so a count read from a damaged file   */
+            /* cannot allocate more than the window holds.                       */
             arrNew = new byte[iCount];
             Array.Copy(BYTER_arrData, BYTER_iPos, arrNew, 0, iCount);
             BYTER_iPos = BYTER_iPos + iCount;
 
+            /* Handed over only now the copy is done. */
             arrValueOut = arrNew;
 
             /* The caller owns the returned array outright. */
@@ -511,7 +551,9 @@ namespace GraphicsEncDec
         /*                                                                    */
         /* Arguments:                                                         */
         /*     arrDestIo    : Destination buffer, written in place.  Must not */
-        /*                    be null and must be large enough.               */
+        /*                    be null (it throws); a                          */
+        /*                    run that would not fit is refused.  It may be   */
+        /*                    the source array itself, overlapping.           */
         /*     iDestOffset  : Index in arrDestIo to start writing at.         */
         /*     iCount       : Bytes to read.                                  */
         /*                                                                    */
@@ -547,6 +589,8 @@ namespace GraphicsEncDec
                 return(false);
             }
 
+            /* Both ends were tested, so the copy cannot throw; then the   */
+            /* cursor past the run.                                        */
             Array.Copy(BYTER_arrData, BYTER_iPos, arrDestIo, iDestOffset, iCount);
             BYTER_iPos = BYTER_iPos + iCount;
 

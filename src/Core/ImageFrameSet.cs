@@ -8,25 +8,28 @@
 /* ImageFrameSet.cs -- an animation: several frames and their timing  (FRM_)  */
 /*----------------------------------------------------------------------------*/
 /* Only one format in this library is animated -- GIF -- so this type exists  */
-/* solely for GIF_TryDecodeFrames and GIF_TryEncodeFrames.  It is defined     */
-/* here with the core types rather than alongside the GIF codec because the   */
-/* public surface is settled once, and a type that appears in two public      */
-/* signatures is part of that surface whether or not anything implements      */
-/* those signatures yet.                                                      */
+/* solely for the GIF codec: GIF_TryDecodeFrames and GIF_TryEncodeFrames,     */
+/* their buffer forms, and the public helpers the encoder is built from (the  */
+/* stack, delta, check, quantise and one-frame write).  It is defined here    */
+/* with the core types rather than alongside the GIF codec, as a type that    */
+/* appears in public signatures is part of the public surface.                */
 /*                                                                            */
 /* FRAMES ARE PRE-COMPOSITED, AND THAT IS THE IMPORTANT DESIGN DECISION HERE. */
 /*                                                                            */
 /* A GIF frame on the wire is not a picture.  It is a PATCH: a sub-rectangle  */
-/* of pixels, plus a disposal method saying what to do with the previous      */
-/* canvas before drawing it (leave it, restore it to the background colour,   */
-/* or restore it to what was there before the last frame).  A decoder that    */
-/* handed those patches straight to the caller would be handing over half a   */
+/* of pixels, plus a disposal method saying what is to be done with that      */
+/* frame's own area once it has been shown, before the next frame is drawn    */
+/* (leave it, restore it to the background color, or restore it to what was   */
+/* there before this frame).  A decoder that handed those patches straight to */
+/* the caller would be handing over half a                                    */
 /* GIF decoder's work along with them, and every consumer would have to       */
 /* reimplement canvas composition -- badly, and differently each time.        */
 /*                                                                            */
 /* So the decoder resolves all of that and every element of FRM_arrFrames is  */
 /* a COMPLETE image of identical dimensions, ready to blit.  This is what stb */
-/* does, and it is the only shape a caller can actually use.                  */
+/* does, and it is the shape a caller can use without compositing anything    */
+/* itself.  This decoder's BACKGROUND method clears its rectangle to zero     */
+/* RGBA; PREVIOUS restores saved samples.                                     */
 /*                                                                            */
 /* The cost is memory: an animation of N frames holds N full images rather    */
 /* than N patches.  That is accepted deliberately.  A caller who genuinely    */
@@ -34,42 +37,45 @@
 /* and is better served by reading the codec than by a leaky buffer type.     */
 /*                                                                            */
 /* A caller that does not care about animation never touches this type at     */
-/* all: GIF_TryDecode returns frame 0 as a plain ImageBuffer.                 */
+/* all: GIF_TryDecode returns frame 0 as a plain IMG_clsBuffer.               */
 /*                                                                            */
 /* PORTABILITY: nothing here is Windows-specific, and nothing in this library */
 /* is -- that constraint is the reason it exists.                             */
 /*----------------------------------------------------------------------------*/
 
+/* The framework: only ArgumentNullException, which FRM_FrameCount throws   */
+/* for a null set -- a caller's own bug.                                    */
 using System;
 
 namespace GraphicsEncDec
 {
     /*------------------------------------------------------------------------*/
-    /* ImageFrameSet:                                                         */
-    /* A decoded animation -- the composited frames, the delay before each    */
-    /* one, and how many times the whole thing should play.  Sealed for the   */
-    /* same reason ImageBuffer is: the "all frames are the same size" and     */
+    /* FRM_clsFrameSet:                                                       */
+    /* A decoded animation -- the composited frames, how long each one stays, */
+    /* and how many times the whole thing should play.  Sealed for the        */
+    /* same reason IMG_clsBuffer is: the "all frames are the same size" and   */
     /* "the two arrays are the same length" invariants are checked by the     */
     /* helper below, and a subclass could break them unobserved.              */
     /*------------------------------------------------------------------------*/
 
-    public sealed class ImageFrameSet
+    public sealed class FRM_clsFrameSet
     {
         /*--------------------------------------------------------------------*/
-        /* Loop-count sentinel.  GIF's NETSCAPE2.0 application extension      */
-        /* encodes "forever" as a literal zero, so this constant is the       */
-        /* format's own value rather than one this library invented -- which  */
-        /* is why it is 0 and not something more obviously special.           */
+        /* Loop-count sentinel.  The NETSCAPE2.0 application extension, a     */
+        /* convention the GIF89a text itself does not hold, encodes "forever" */
+        /* as a literal zero, so this constant is that value rather than one  */
+        /* this library invented -- which is why it is 0 and not something    */
+        /* more obviously special.                                            */
         /*--------------------------------------------------------------------*/
 
         public const int FRM_LOOP_FOREVER = 0;           // play endlessly; GIF's own encoding
 
         /*--------------------------------------------------------------------*/
-        /* A sane ceiling on frame count, for the same reason ImageBuffer     */
-        /* caps its dimensions: a corrupt or hostile file must fail fast      */
-        /* rather than make the decoder allocate until the process dies.      */
-        /* Twenty thousand frames is far beyond any real animation and far    */
-        /* below anything that could exhaust memory on its own.               */
+        /* A ceiling on frame count, for the same reason IMG_clsBuffer caps   */
+        /* its dimensions: a corrupt or malformed file must fail fast rather  */
+        /* than make the decoder allocate until the process dies.  It bounds  */
+        /* the count alone: each frame is a whole canvas, so what a set can   */
+        /* hold is this times the canvas, which nothing here bounds.          */
         /*--------------------------------------------------------------------*/
 
         public const int FRM_MAX_FRAMES = 20000;         // refuse anything claiming more
@@ -80,9 +86,9 @@ namespace GraphicsEncDec
         /* greps to exactly one definition.                                   */
         /*--------------------------------------------------------------------*/
 
-        public ImageBuffer[] FRM_arrFrames;              // fully composited frames, all identical in size
-        public int[]         FRM_arrDelaysMs;            // delay BEFORE showing frame i, in milliseconds
-        public int           FRM_iLoopCount;             // FRM_LOOP_FOREVER, or a positive play count
+        public IMG_clsBuffer[] FRM_arrFrames;              // fully composited frames, all identical in size
+        public int[]           FRM_arrDelaysMs;            // how long frame i stays, in milliseconds: GIF89a's Delay Time, whose clock starts once the graphic is rendered
+        public int             FRM_iLoopCount;             // FRM_LOOP_FOREVER, or a positive play count
 
         /*--------------------------------------------------------------------*/
         /* FRM_TryValidate:                                                   */
@@ -99,10 +105,10 @@ namespace GraphicsEncDec
         /* file rather than as a refusal.  Catching it here turns a puzzling  */
         /* bad GIF into a sentence.                                           */
         /*                                                                    */
-        /* Delays are NOT validated beyond the array length.  A zero or       */
-        /* negative delay is legal on the wire (viewers clamp it to their own */
-        /* minimum), so refusing one would reject files that decode fine      */
-        /* everywhere else.                                                   */
+        /* Delays are NOT validated beyond the array length, as a zero delay  */
+        /* is legal on the wire and GifCodec.cs's encoder tests what it can   */
+        /* write: negative, and not a whole number of its units, are refused  */
+        /* there.                                                             */
         /*                                                                    */
         /* Arguments:                                                         */
         /*     frmIn    : The animation to check.  A null reference is        */
@@ -113,17 +119,19 @@ namespace GraphicsEncDec
         /*                offending frame index where there is one.           */
         /*                                                                    */
         /* Returns:                                                           */
-        /*     bool     : true when the animation is safe to encode; false    */
-        /*                otherwise.                                          */
+        /*     bool     : true when the structural checks pass; false         */
+        /*                otherwise.  The GIF-specific delay and color limits */
+        /*                are the encoder's own.                              */
         /*--------------------------------------------------------------------*/
 
-        public static bool FRM_TryValidate(ImageFrameSet frmIn, out string sReason)
+        public static bool FRM_TryValidate(FRM_clsFrameSet frmIn, out string sReason)
         {
-            ImageBuffer imgFirst;
-            ImageBuffer imgThis;
-            string      sFrameReason;
-            int         i;
+            IMG_clsBuffer imgFirst;
+            IMG_clsBuffer imgThis;
+            string        sFrameReason;
+            int           i;
 
+            /* Clear until a test below finds the first problem. */
             sReason = "";
 
             if (frmIn == null)
@@ -139,7 +147,10 @@ namespace GraphicsEncDec
             }
 
             if (frmIn.FRM_arrDelaysMs == null)
-            {   /* Timing is not optional: an animation without delays is not an animation. */
+            {   /* This type carries one delay per frame, so a set without the   */
+                /* array cannot say how long any frame stays.  A GIF itself      */
+                /* may carry no timing (its Graphic Control Extension is         */
+                /* optional); the decoder still fills this array, with zero.     */
                 sReason = "frame set has no delay array";
                 return(false);
             }
@@ -173,9 +184,10 @@ namespace GraphicsEncDec
             /* Frame 0 sets the shape every other frame must match. */
             imgFirst = frmIn.FRM_arrFrames[0];
 
+            /* Every frame must be safe to index and match that first shape. */
             for (i = 0; i < frmIn.FRM_arrFrames.Length; i++)
-            {   /* Walk every frame: each must be a valid buffer in its own   */
-                /* right AND agree with frame 0 on geometry.                  */
+            {   /* One frame per iteration: each must be a valid buffer in its   */
+                /* own right AND agree with frame 0 on geometry.                 */
                 imgThis = frmIn.FRM_arrFrames[i];
 
                 if (imgThis == null)
@@ -184,7 +196,7 @@ namespace GraphicsEncDec
                     return(false);
                 }
 
-                if (!ImageBuffer.IMG_TryValidate(imgThis, out sFrameReason))
+                if (!IMG_clsBuffer.IMG_TryValidate(imgThis, out sFrameReason))
                 {   /* The frame is individually malformed; pass its own reason up with the index. */
                     sReason = "frame " + i.ToString() + " is invalid: " + sFrameReason;
                     return(false);
@@ -202,7 +214,8 @@ namespace GraphicsEncDec
 
                 if (imgThis.IMG_iChannels != imgFirst.IMG_iChannels ||
                     imgThis.IMG_iBitsPerSample != imgFirst.IMG_iBitsPerSample)
-                {   /* Mixed pixel formats across frames would need a per-frame conversion nobody asked for. */
+                {   /* Mixed pixel formats across frames would need a per-frame   */
+                    /* conversion the encoder does not do.                        */
                     sReason = "frame " + i.ToString() + " has " +
                               imgThis.IMG_iChannels.ToString() + " channels at " +
                               imgThis.IMG_iBitsPerSample.ToString() + " bits, but frame 0 has " +
@@ -212,8 +225,9 @@ namespace GraphicsEncDec
                 }
             }
 
-            /* Every frame is valid, present, and identical in shape to the   */
-            /* first, and the delay array lines up with it: safe to encode.   */
+            /* Every frame is present, valid and the same shape as the first,   */
+            /* and the delay array lines up with it: the structural checks      */
+            /* pass.                                                            */
             return(true);
         }
 
@@ -227,15 +241,19 @@ namespace GraphicsEncDec
         /* one, and picking the wrong one by habit is how that stops being    */
         /* true unnoticed.                                                    */
         /*                                                                    */
+        /* Public surface, kept for callers outside the library; inside it    */
+        /* the GIF codec reads FRM_arrFrames.Length itself.                   */
+        /*                                                                    */
         /* Arguments:                                                         */
-        /*     frmIn  : An animation that has already been validated.  Must   */
-        /*              not be null.                                          */
+        /*     frmIn  : An animation, validated for the count to mean         */
+        /*              anything.  A null set throws ArgumentNullException,   */
+        /*              and one with no frame array throws at the read.       */
         /*                                                                    */
         /* Returns:                                                           */
         /*     int    : Frame count, always at least 1 on a validated set.    */
         /*--------------------------------------------------------------------*/
 
-        public static int FRM_FrameCount(ImageFrameSet frmIn)
+        public static int FRM_FrameCount(FRM_clsFrameSet frmIn)
         {
             if (frmIn == null)
             {   /* A null here is a caller bug, not file data, so it throws. */
